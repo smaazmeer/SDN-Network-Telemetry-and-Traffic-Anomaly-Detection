@@ -23,6 +23,8 @@ from os_ken.lib.packet import ethernet
 from os_ken.lib.packet import ether_types
 from os_ken.lib import hub # My Custom Changes
 import time # Customly Added
+import math
+
 
 class SimpleSwitch13(app_manager.OSKenApp):
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
@@ -42,7 +44,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
 
         ## Host Level Blocking ##
         self.flow_stats = {}
-        self.flow_ewma_stats = {}
+        self.host_stats = {} #(ewma_mean, ewma_var, strike_count, is_blocked)
 
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
@@ -166,16 +168,16 @@ class SimpleSwitch13(app_manager.OSKenApp):
         dpid = ev.msg.datapath.id
         current_time = time.time()
         print(f"\n--- Flow Stats for Switch {ev.msg.datapath.id} ---")
-
+        
         # Sort and print only the actual learned flows (Priority 1)
         flows = [flow for flow in body if flow.priority == 1]
         for stat in sorted(flows, key=lambda f: f.match.get('in_port', 0)):
 
-            eth_src = stat.match.get('eth_src')
-            if not eth_src:
+            mac = stat.match.get('eth_src')
+            if mac is None:
                 continue
 
-            key = (dpid, eth_src)
+            key = (dpid, mac)
             if key in self.flow_stats:
                 prev_packets, prev_time = self.flow_stats[key]
                 time_diff = current_time - prev_time
@@ -183,25 +185,59 @@ class SimpleSwitch13(app_manager.OSKenApp):
                 if time_diff > 0:
                     pps = (stat.packet_count - prev_packets)/time_diff
 
-                    if key not in self.flow_ewma_stats:
-                        self.flow_ewma_stats[key] = 0
+                    if key not in self.host_stats:
+                        self.host_stats[key] = {
+                            'ewma_mean' : pps,
+                            'ewma_var' : 0.0,
+                            'strike_count' : 0,
+                            'is_blocked' : False
+                        }
+                        continue
 
-                    old_ewma = self.flow_ewma_stats[key]
-                    new_ewma = (self.ALPHA * pps) + ((1-self.ALPHA) * old_ewma)
-                    self.flow_ewma_stats[key] = new_ewma
+                    if self.host_stats[key]['is_blocked']:
+                        continue
+                        
+                    old_ewma_mean = self.host_stats[key]['ewma_mean']
+                    old_ewma_var = self.host_stats[key]['ewma_var']
+                    old_strike_count = self.host_stats[key]['strike_count']
+                    diff = pps - old_ewma_mean
+                    
+                    new_ewma_mean = old_ewma_mean + (self.ALPHA * diff)
+                    new_ewma_var = (1 - self.ALPHA) * (old_ewma_var + (self.ALPHA * (diff**2)))
+                    
+                    # Prevent math domain error from floating point drift
+                    if new_ewma_var < 0:
+                        new_ewma_var = 0.0
+                        
+                    std_dev = math.sqrt(new_ewma_var)
 
-                    print(f"   [MAC {eth_src}] Speed: {pps:.2f} PPS (Avg: {new_ewma:.2f})")
+                    if std_dev < 0.1:
+                        std_dev = 0.1
 
-                    if pps > 40 and pps > (new_ewma * 2):
-                        print(f"\n[!!!] DDOS ATTACK DETECTED ON SWITCH {dpid} FROM MAC {eth_src} [!!!]")
-                        print(f"Normal Speed: {new_ewma:.2f} PPS | Attack Speed: {pps:.2f} PPS\n")
+                    z_score = (pps - new_ewma_mean) / std_dev
+                    if z_score > 3:
+                        old_strike_count += 1
+                    else:
+                        old_strike_count = 0
 
+                    
+                    self.host_stats[key]['ewma_mean'] = new_ewma_mean
+                    self.host_stats[key]['ewma_var'] = new_ewma_var
+                    self.host_stats[key]['strike_count'] = old_strike_count
+
+                    print(f"   [MAC {mac}] Speed: {pps:.2f} | Z-Score: {z_score:.2f}")
+
+                    if self.host_stats[key]['strike_count'] >= 3:
+                        
+                        print(f"\n[!!!] DDOS ATTACK DETECTED ON SWITCH {dpid} FROM MAC {mac} [!!!]")
+                        print(f"Normal Speed: {new_ewma_mean:.2f} PPS | Attack Speed: {pps:.2f} PPS\n")
+
+                        self.host_stats[key]['is_blocked'] = True
                         datapath = ev.msg.datapath
                         ofproto = datapath.ofproto
                         parser = datapath.ofproto_parser
 
-                        # Match ONLY the attacker's Source MAC address!
-                        match = parser.OFPMatch(eth_src=eth_src)
+                        match = parser.OFPMatch(eth_src=mac)
                         
                         actions = [] # Empty actions list means "DROP"
                         inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
@@ -214,13 +250,13 @@ class SimpleSwitch13(app_manager.OSKenApp):
                             hard_timeout=30
                         )
                         datapath.send_msg(mod)
-                        print(f"[*] MITIGATION TRIGGERED: Blocked MAC {eth_src} for 30 seconds!\n")
+                        print(f"[*] MITIGATION TRIGGERED: Blocked MAC {mac} for 30 seconds!\n")
 
             self.flow_stats[key] = (stat.packet_count, current_time)
 
             print(f"Port {stat.match.get('in_port')} -> MAC {stat.match.get('eth_dst')} | "
                     f"Packets: {stat.packet_count} | Bytes: {stat.byte_count}")
-
+            
     @set_ev_cls(ofp_event.EventOFPPortStatsReply, MAIN_DISPATCHER)
     def _port_stats_reply_handler(self, ev):
         body = ev.msg.body
