@@ -40,6 +40,10 @@ class SimpleSwitch13(app_manager.OSKenApp):
         self.ALPHA = 0.1
         self.ewma_stats = {}
 
+        ## Host Level Blocking ##
+        self.flow_stats = {}
+        self.flow_ewma_stats = {}
+
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
         datapath = ev.msg.datapath
@@ -134,7 +138,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
                                   in_port=in_port, actions=actions, data=data)
         datapath.send_msg(out)
 
-    ### CUSTOM TELEMETRY POLLING FUNCTIONS ###
+    """ CUSTOM TELEMETRY POLLING FUNCTIONS """
     def _monitor(self):
         ### Background thread that asks switches for stats every 5 seconds ###
         while True:
@@ -159,11 +163,61 @@ class SimpleSwitch13(app_manager.OSKenApp):
     def _flow_stats_reply_handler(self, ev):
         ### Triggered automatically when a switch replies with Flow stats ###
         body = ev.msg.body
+        dpid = ev.msg.datapath.id
+        current_time = time.time()
         print(f"\n--- Flow Stats for Switch {ev.msg.datapath.id} ---")
 
         # Sort and print only the actual learned flows (Priority 1)
         flows = [flow for flow in body if flow.priority == 1]
         for stat in sorted(flows, key=lambda f: f.match.get('in_port', 0)):
+
+            eth_src = stat.match.get('eth_src')
+            if not eth_src:
+                continue
+
+            key = (dpid, eth_src)
+            if key in self.flow_stats:
+                prev_packets, prev_time = self.flow_stats[key]
+                time_diff = current_time - prev_time
+
+                if time_diff > 0:
+                    pps = (stat.packet_count - prev_packets)/time_diff
+
+                    if key not in self.flow_ewma_stats:
+                        self.flow_ewma_stats[key] = 0
+
+                    old_ewma = self.flow_ewma_stats[key]
+                    new_ewma = (self.ALPHA * pps) + ((1-self.ALPHA) * old_ewma)
+                    self.flow_ewma_stats[key] = new_ewma
+
+                    print(f"   [MAC {eth_src}] Speed: {pps:.2f} PPS (Avg: {new_ewma:.2f})")
+
+                    if pps > 40 and pps > (new_ewma * 2):
+                        print(f"\n[!!!] DDOS ATTACK DETECTED ON SWITCH {dpid} FROM MAC {eth_src} [!!!]")
+                        print(f"Normal Speed: {new_ewma:.2f} PPS | Attack Speed: {pps:.2f} PPS\n")
+
+                        datapath = ev.msg.datapath
+                        ofproto = datapath.ofproto
+                        parser = datapath.ofproto_parser
+
+                        # Match ONLY the attacker's Source MAC address!
+                        match = parser.OFPMatch(eth_src=eth_src)
+                        
+                        actions = [] # Empty actions list means "DROP"
+                        inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
+                        
+                        mod = parser.OFPFlowMod(
+                            datapath=datapath, 
+                            priority=100, 
+                            match=match, 
+                            instructions=inst, 
+                            hard_timeout=30
+                        )
+                        datapath.send_msg(mod)
+                        print(f"[*] MITIGATION TRIGGERED: Blocked MAC {eth_src} for 30 seconds!\n")
+
+            self.flow_stats[key] = (stat.packet_count, current_time)
+
             print(f"Port {stat.match.get('in_port')} -> MAC {stat.match.get('eth_dst')} | "
                     f"Packets: {stat.packet_count} | Bytes: {stat.byte_count}")
 
@@ -199,31 +253,32 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         self.ewma_stats[key] = (new_tx_ewma, new_rx_ewma)
                         print(f"Port {stat.port_no} | TX: {tx_pps:.2f} PPS (Avg: {new_tx_ewma:.2f}) | RX: {rx_pps:.2f} PPS (Avg: {new_rx_ewma:.2f})")
 
-                        if rx_pps > 40 and rx_pps > (new_rx_ewma * 2):
-                            print(f"\n[!!!] DDOS ATTACK DETECTED ON SWITCH {ev.msg.datapath.id} PORT {stat.port_no} [!!!]")
-                            print(f"Normal Speed: {new_rx_ewma:.2f} PPS | Attack Speed: {rx_pps:.2f} PPS\n")
+                        """ COMMENTING OUT --- Port level Traffic Blocker"""
+                        # if rx_pps > 40 and rx_pps > (new_rx_ewma * 2):
+                        #     print(f"\n[!!!] DDOS ATTACK DETECTED ON SWITCH {ev.msg.datapath.id} PORT {stat.port_no} [!!!]")
+                        #     print(f"Normal Speed: {new_rx_ewma:.2f} PPS | Attack Speed: {rx_pps:.2f} PPS\n")
 
-                            datapath = ev.msg.datapath
-                            ofproto = datapath.ofproto
-                            parser = datapath.ofproto_parser
+                        #     datapath = ev.msg.datapath
+                        #     ofproto = datapath.ofproto
+                        #     parser = datapath.ofproto_parser
 
-                            match = parser.OFPMatch(in_port=stat.port_no)
+                        #     match = parser.OFPMatch(in_port=stat.port_no)
                             
                             
-                            actions = [] # Empty actions list means "DROP"
-                            inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
+                        #     actions = [] # Empty actions list means "DROP"
+                        #     inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
                             
-                            # 3. Push a high-priority Flow Mod to drop the traffic. 
+                        #     # 3. Push a high-priority Flow Mod to drop the traffic. 
                         
-                            mod = parser.OFPFlowMod(
-                                datapath=datapath, 
-                                priority=100, 
-                                match=match, 
-                                instructions=inst, 
-                                hard_timeout=30 # means the block autolifts after 30 seconds.
-                            )
-                            datapath.send_msg(mod)
-                            print(f"[*] MITIGATION TRIGGERED: Blocked port {stat.port_no} for 30 seconds!\n")
+                        #     mod = parser.OFPFlowMod(
+                        #         datapath=datapath, 
+                        #         priority=100, 
+                        #         match=match, 
+                        #         instructions=inst, 
+                        #         hard_timeout=30 # means the block autolifts after 30 seconds.
+                        #     )
+                        #     datapath.send_msg(mod)
+                        #     print(f"[*] MITIGATION TRIGGERED: Blocked port {stat.port_no} for 30 seconds!\n")
                 
                 # 2. Save the current stats into memory for the NEXT loop
                 self.port_stats[key] = (stat.tx_packets, stat.rx_packets, current_time)
