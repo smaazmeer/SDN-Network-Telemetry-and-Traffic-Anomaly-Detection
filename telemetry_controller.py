@@ -148,6 +148,15 @@ class SimpleSwitch13(app_manager.OSKenApp):
                 self._request_stats(dp)
             hub.sleep(5)  # Wait 5 seconds before asking again
 
+    def _unblock_host(self, key, delay):
+        hub.sleep(delay)
+        if key in self.host_stats:
+            self.host_stats[key]['is_blocked'] = False
+            self.host_stats[key]['delay'] = 0
+            print(f"[*] MEMORY RESET: MAC {key[1]} block expired. Monitoring resumed.")
+
+
+
     def _request_stats(self, datapath):
         ### Send the actual OpenFlow request messages to the switch ###
         ofproto = datapath.ofproto
@@ -182,7 +191,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
                 prev_packets, prev_time = self.flow_stats[key]
                 time_diff = current_time - prev_time
 
-                if time_diff > 0:
+                if time_diff >= 1.0:
                     pps = (stat.packet_count - prev_packets)/time_diff
 
                     if key not in self.host_stats:
@@ -209,21 +218,20 @@ class SimpleSwitch13(app_manager.OSKenApp):
                     if new_ewma_var < 0:
                         new_ewma_var = 0.0
                         
-                    std_dev = math.sqrt(new_ewma_var)
+                    std_dev = math.sqrt(old_ewma_var)
 
                     if std_dev < 0.1:
                         std_dev = 0.1
 
-                    z_score = (pps - new_ewma_mean) / std_dev
-                    if z_score > 3:
+                    z_score = (pps - old_ewma_mean) / std_dev
+                    if z_score > 3 and pps > 500:
                         old_strike_count += 1
+                        self.host_stats[key]['strike_count'] = old_strike_count
                     else:
                         old_strike_count = 0
-
-                    
-                    self.host_stats[key]['ewma_mean'] = new_ewma_mean
-                    self.host_stats[key]['ewma_var'] = new_ewma_var
-                    self.host_stats[key]['strike_count'] = old_strike_count
+                        self.host_stats[key]['strike_count'] = old_strike_count
+                        self.host_stats[key]['ewma_mean'] = new_ewma_mean
+                        self.host_stats[key]['ewma_var'] = new_ewma_var
 
                     print(f"   [MAC {mac}] Speed: {pps:.2f} | Z-Score: {z_score:.2f}")
 
@@ -247,10 +255,12 @@ class SimpleSwitch13(app_manager.OSKenApp):
                             priority=100, 
                             match=match, 
                             instructions=inst, 
-                            hard_timeout=30
+                            hard_timeout=10
                         )
                         datapath.send_msg(mod)
-                        print(f"[*] MITIGATION TRIGGERED: Blocked MAC {mac} for 30 seconds!\n")
+                        print(f"[*] MITIGATION TRIGGERED: Blocked MAC {mac} for 10 seconds!\n")
+
+                        hub.spawn(self._unblock_host, key, 10)
 
             self.flow_stats[key] = (stat.packet_count, current_time)
 
