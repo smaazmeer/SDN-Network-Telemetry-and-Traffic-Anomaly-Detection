@@ -119,7 +119,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
                 return
             else:
                 self.add_flow(datapath, 1, match, actions)
-                
+
         data = None
         if msg.buffer_id == ofproto.OFP_NO_BUFFER:
             data = msg.data
@@ -163,26 +163,26 @@ class SimpleSwitch13(app_manager.OSKenApp):
         body = ev.msg.body
         dpid = ev.msg.datapath.id
         current_time = time.time()
-        print(f"\n--- Flow Stats for Switch {dpid} ---")
         
         flows = [flow for flow in body if flow.priority == 1]
         
-        # Step 1: Aggregate all packets for each Source IP across multiple flows
+        # Aggregate packets per IP
         ip_totals = {}
         for stat in flows:
             attacker_ip = stat.match.get('ipv4_src')
             if attacker_ip is None:
                 continue
-                
             if attacker_ip not in ip_totals:
                 ip_totals[attacker_ip] = 0
             ip_totals[attacker_ip] += stat.packet_count
-            
-            # Print individual flow details
-            print(f"Port {stat.match.get('in_port')} -> IP {stat.match.get('ipv4_dst')} | "
-                  f"Packets: {stat.packet_count} | Bytes: {stat.byte_count}")
 
-        # Step 2: Calculate PPS and run DDoS detection on the aggregated totals
+        # Dashboard Header for Flows
+        print(f"\n" + "="*65)
+        print(f"   [SWITCH {dpid}] HOST TRAFFIC & DDOS ANOMALY TRACKER")
+        print("="*65)
+        print(f"{'Source IP':<15} | {'Speed (PPS)':<12} | {'Z-Score':<8} | {'Status':<15}")
+        print("-" * 65)
+
         for attacker_ip, total_packets in ip_totals.items():
             key = (dpid, attacker_ip)
             
@@ -200,11 +200,12 @@ class SimpleSwitch13(app_manager.OSKenApp):
                             'strike_count' : 0,
                             'is_blocked' : False
                         }
-                        # Save history and skip to next poll to establish baseline
                         self.flow_stats[key] = (total_packets, current_time)
                         continue
 
+                    # If already blocked, show that on the dashboard
                     if self.host_stats[key]['is_blocked']:
+                        print(f"{attacker_ip:<15} | {pps:<12.2f} | {'-':<8} | [BLOCKED]")
                         self.flow_stats[key] = (total_packets, current_time)
                         continue
                         
@@ -233,12 +234,19 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         self.host_stats[key]['ewma_mean'] = new_ewma_mean
                         self.host_stats[key]['ewma_var'] = new_ewma_var
 
-                    print(f"   [IP {attacker_ip}] Speed: {pps:.2f} | Z-Score: {z_score:.2f}")
+                    # Determine visual status for terminal
+                    if old_strike_count > 0:
+                        status = f"WARN ({old_strike_count}/3)"
+                    else:
+                        status = "NORMAL"
+
+                    # Print table row
+                    print(f"{attacker_ip:<15} | {pps:<12.2f} | {z_score:<8.2f} | {status}")
 
                     if self.host_stats[key]['strike_count'] >= 3:
-                        print(f"\n[!!!] DDOS ATTACK DETECTED ON SWITCH {dpid} FROM IP {attacker_ip} [!!!]")
-                        print(f"Normal Speed: {new_ewma_mean:.2f} PPS | Attack Speed: {pps:.2f} PPS\n")
-
+                        print(f"\n[!!!] MITIGATION TRIGGERED [!!!]")
+                        print(f"Blocked IP {attacker_ip} on Switch {dpid} for 10 seconds!")
+                        
                         self.host_stats[key]['is_blocked'] = True
                         datapath = ev.msg.datapath
                         ofproto = datapath.ofproto
@@ -255,26 +263,27 @@ class SimpleSwitch13(app_manager.OSKenApp):
                             hard_timeout=10
                         )
                         datapath.send_msg(mod)
-                        print(f"[*] MITIGATION TRIGGERED: Blocked IP {attacker_ip} for 10 seconds!\n")
-
                         hub.spawn(self._unblock_host, key, 10)
 
-            # Update the previous packet count for the next cycle
             self.flow_stats[key] = (total_packets, current_time)
-
+            
     @set_ev_cls(ofp_event.EventOFPPortStatsReply, MAIN_DISPATCHER)
     def _port_stats_reply_handler(self, ev):
         body = ev.msg.body
         dpid = ev.msg.datapath.id
         current_time = time.time()
         
-        print(f"\n--- Port Speed (PPS) for Switch {dpid} ---")
+        # Dashboard Header for Ports
+        print(f"\n" + "="*50)
+        print(f"   [SWITCH {dpid}] PHYSICAL PORT STATISTICS")
+        print("="*50)
+        print(f"{'Port':<8} | {'TX (PPS)':<15} | {'RX (PPS)':<15}")
+        print("-" * 50)
         
         for stat in sorted(body, key=lambda port: port.port_no):
             if stat.port_no < 4000000000: 
                 key = (dpid, stat.port_no)
                 
-                # 1. If we have seen this port before, calculate the speed!
                 if key in self.port_stats:
                     prev_tx, prev_rx, prev_time = self.port_stats[key]
                     time_diff = current_time - prev_time
@@ -284,17 +293,15 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         rx_pps = (stat.rx_packets - prev_rx) / time_diff
 
                         if key not in self.ewma_stats: 
-                            self.ewma_stats[key] = (tx_pps, rx_pps)  ## if this is first time, current speed = baseline
+                            self.ewma_stats[key] = (tx_pps, rx_pps) 
 
-                        # Calculate the new blended baseline
                         old_tx_ewma, old_rx_ewma = self.ewma_stats[key]
                         new_tx_ewma = (self.ALPHA * tx_pps) + ((1 - self.ALPHA) * old_tx_ewma)
                         new_rx_ewma = (self.ALPHA * rx_pps) + ((1 - self.ALPHA) * old_rx_ewma)
 
                         self.ewma_stats[key] = (new_tx_ewma, new_rx_ewma)
-                        print(f"Port {stat.port_no} | TX: {tx_pps:.2f} PPS (Avg: {new_tx_ewma:.2f}) | RX: {rx_pps:.2f} PPS (Avg: {new_rx_ewma:.2f})")
-
-                        """ COMMENTING OUT --- Port level Traffic Blocker"""
+                        
+                        # Print table row
+                        print(f"{stat.port_no:<8} | {tx_pps:<15.2f} | {rx_pps:<15.2f}")
                 
-                # 2. Save the current stats into memory for the NEXT loop
                 self.port_stats[key] = (stat.tx_packets, stat.rx_packets, current_time)
