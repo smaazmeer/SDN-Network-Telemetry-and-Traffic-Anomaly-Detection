@@ -7,16 +7,28 @@ from os_ken.lib.packet import packet
 from os_ken.lib.packet import ethernet
 from os_ken.lib.packet import ether_types
 from os_ken.lib.packet import ipv4  # My Custom Changes
+from os_ken.lib.packet import tcp, udp
 from os_ken.lib import hub 
 import time # Customly Added
 import math
+import os
 
+"""SETTINGS"""
+poll_interval = float(os.environ.get("POLL_INTERVAL", 5))
+z_score_threshold = float(os.environ.get("Z_SCORE", 3))
+max_normal_PPS = float(os.environ.get("MAX_PPS", 500))
+max_strike_counts = int(os.environ.get("STRIKE_COUNTS", 3))
+block_timeout = int(os.environ.get("BLOCK_TIMEOUT", 10))
+block_priority = int(os.environ.get("PRIORITY", 100))
+alpha = float(os.environ.get("ALPHA", 0.1))
+warm_up_timeout = 10 + poll_interval # 10s is my baseline 
 
 class SimpleSwitch13(app_manager.OSKenApp):
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
 
     def __init__(self, *args, **kwargs):
         super(SimpleSwitch13, self).__init__(*args, **kwargs)
+        
         self.mac_to_port = {}
 
         # custom Changes (Telemetry)
@@ -25,12 +37,17 @@ class SimpleSwitch13(app_manager.OSKenApp):
         self.port_stats = {} ## acts as a controller memory to keep track of switch's port stats
 
         ## IMPLEMENTING EWMA ##
-        self.ALPHA = 0.1
+        self.ALPHA = alpha
         self.ewma_stats = {}
 
         ## Host Level Blocking ##
         self.flow_stats = {}
         self.host_stats = {} #(ewma_mean, ewma_var, strike_count, is_blocked)
+
+        self.request_seen = set()
+        self.port_prev = {}
+
+        print(f"SETTINGS: POLL INTERVAL = {poll_interval}, Z_SCORE THRESHOLD = {z_score_threshold}, MAX NORMAL = {max_normal_PPS}, MAX STRIKE_COUNT = {max_strike_counts}, ALPHA = {alpha}, BLOCK_TIMEOUT = {block_timeout}")
 
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
@@ -89,7 +106,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
         dpid = format(datapath.id, "d").zfill(16)
         self.mac_to_port.setdefault(dpid, {})
 
-        self.logger.info("packet in %s %s %s %s", dpid, src, dst, in_port)
+        self.logger.debug("packet in %s %s %s %s", dpid, src, dst, in_port)
 
         # learn a mac address to avoid FLOOD next time.
         self.mac_to_port[dpid][src] = in_port
@@ -107,8 +124,26 @@ class SimpleSwitch13(app_manager.OSKenApp):
         if out_port != ofproto.OFPP_FLOOD:
             if eth.ethertype == ether_types.ETH_TYPE_IP:
                 ip_pkt = pkt.get_protocols(ipv4.ipv4)[0]
-                # You MUST include eth_type=0x0800 when matching IPv4 fields
-                match = parser.OFPMatch(in_port=in_port, eth_type=0x0800, ipv4_src=ip_pkt.src, ipv4_dst=ip_pkt.dst)
+                tcp_pkt = pkt.get_protocol(tcp.tcp)
+                udp_pkt = pkt.get_protocol(udp.udp)
+
+                if tcp_pkt:
+
+                    is_syn = tcp_pkt.has_flags(tcp.TCP_SYN) and not tcp_pkt.has_flags(tcp.TCP_ACK)
+                    reverse = (datapath.id, ip_pkt.dst, ip_pkt.src)
+                    is_reply = (not is_syn) and (reverse in self.request_seen)
+
+                    if is_reply:
+                        match = parser.OFPMatch(in_port=in_port, eth_type=0x0800, ip_proto=6, ipv4_src=ip_pkt.src, ipv4_dst=ip_pkt.dst)
+                    else:
+                        self.request_seen.add((datapath.id, ip_pkt.src, ip_pkt.dst))
+                        match = parser.OFPMatch(in_port=in_port, eth_type=0x0800, ip_proto=6, ipv4_src=ip_pkt.src, ipv4_dst=ip_pkt.dst, tcp_dst=tcp_pkt.dst_port)
+
+                elif udp_pkt:
+                    match = parser.OFPMatch(in_port=in_port, eth_type=0x0800, ip_proto=17, ipv4_src=ip_pkt.src, ipv4_dst=ip_pkt.dst, udp_dst=udp_pkt.dst_port)
+
+                else:    
+                    match = parser.OFPMatch(in_port=in_port, eth_type=0x0800, ip_proto=ip_pkt.proto, ipv4_src=ip_pkt.src, ipv4_dst=ip_pkt.dst)
             else:
                 # --- FIX: Added eth_type=eth.ethertype so non-IP rules don't swallow IP packets ---
                 match = parser.OFPMatch(in_port=in_port, eth_type=eth.ethertype, eth_dst=dst, eth_src=src)
@@ -134,16 +169,32 @@ class SimpleSwitch13(app_manager.OSKenApp):
         while True:
             for dp in self.datapaths.values():
                 self._request_stats(dp)
-            hub.sleep(5)  # Wait 5 seconds before asking again
+            hub.sleep(poll_interval)  # Wait 5 seconds before asking again
 
     def _unblock_host(self, key, delay):
         hub.sleep(delay)
         if key in self.host_stats:
             self.host_stats[key]['is_blocked'] = False
             self.host_stats[key]['delay'] = 0
-            print(f"[*] MEMORY RESET: MAC {key[1]} block expired. Monitoring resumed.")
+            print(f"[*] MEMORY RESET: IP {key[1]} block expired. Monitoring resumed.")
 
+    def _calculate_entropy(self, port_counts):
+        total = 0
+        for count in port_counts.values():
+            total += count
 
+        if total == 0:
+            return 0.0
+
+        entropy = 0
+        for port, count in port_counts.items():
+            if count == 0:
+                continue
+            p = count/total
+            entropy += -p * math.log2(p)
+
+        return entropy
+        
 
     def _request_stats(self, datapath):
         ### Send the actual OpenFlow request messages to the switch ###
@@ -170,11 +221,30 @@ class SimpleSwitch13(app_manager.OSKenApp):
         ip_totals = {}
         for stat in flows:
             attacker_ip = stat.match.get('ipv4_src')
+            attacker_port = stat.match.get('tcp_dst')
+
             if attacker_ip is None:
                 continue
-            if attacker_ip not in ip_totals:
-                ip_totals[attacker_ip] = 0
-            ip_totals[attacker_ip] += stat.packet_count
+            ip_totals[attacker_ip] = ip_totals.get(attacker_ip, 0) + stat.packet_count
+
+        per_src = {}
+        for stat in flows:
+            src = stat.match.get('ipv4_src')
+            port = stat.match.get('tcp_dst')
+            if src is None or port is None:
+                continue
+
+            key = (dpid, src, port)
+            adjusted_packet_count = stat.packet_count + 1
+            delta = adjusted_packet_count - self.port_prev.get(key, 0)
+            self.port_prev[key] = adjusted_packet_count
+
+            if delta > 0:
+                per_src.setdefault(attacker_ip, {})[port] = delta
+
+        for src, port_counts in per_src.items():
+            entropy = self._calculate_entropy(port_counts)
+            print(f"[ENTROPY] sw{dpid} {src} | ports: {len(port_counts)} | packets: {sum(port_counts.values())} | Entropy = {entropy:.2f} bits")
 
         # Dashboard Header for Flows
         print(f"\n" + "="*65)
@@ -190,23 +260,28 @@ class SimpleSwitch13(app_manager.OSKenApp):
                 prev_packets, prev_time = self.flow_stats[key]
                 time_diff = current_time - prev_time
 
-                if time_diff >= 1.0:
+                if time_diff > 0.1:
                     pps = (total_packets - prev_packets) / time_diff
+                    self.flow_stats[key] = (total_packets, current_time)
 
                     if key not in self.host_stats:
                         self.host_stats[key] = {
+                            'first_seen' : current_time,
                             'ewma_mean' : pps,
                             'ewma_var' : 0.0,
                             'strike_count' : 0,
+                            'warm_up' : True,
                             'is_blocked' : False
                         }
-                        self.flow_stats[key] = (total_packets, current_time)
+                        
                         continue
+
+                    if current_time - self.host_stats[key]['first_seen'] > warm_up_timeout:
+                        self.host_stats[key]['warm_up'] = False
 
                     # If already blocked, show that on the dashboard
                     if self.host_stats[key]['is_blocked']:
                         print(f"{attacker_ip:<15} | {pps:<12.2f} | {'-':<8} | [BLOCKED]")
-                        self.flow_stats[key] = (total_packets, current_time)
                         continue
                         
                     old_ewma_mean = self.host_stats[key]['ewma_mean']
@@ -225,7 +300,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         std_dev = 0.1
 
                     z_score = (pps - old_ewma_mean) / std_dev
-                    if z_score > 3 and pps > 500:
+                    if z_score > z_score_threshold and pps > max_normal_PPS and not self.host_stats[key]['warm_up']:
                         old_strike_count += 1
                         self.host_stats[key]['strike_count'] = old_strike_count
                     else:
@@ -235,17 +310,19 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         self.host_stats[key]['ewma_var'] = new_ewma_var
 
                     # Determine visual status for terminal
-                    if old_strike_count > 0:
-                        status = f"WARN ({old_strike_count}/3)"
+                    if self.host_stats[key]['warm_up']:
+                        status = "WARM UP"
+                    elif old_strike_count > 0:
+                        status = f"WARN ({old_strike_count}/{max_strike_counts})"
                     else:
                         status = "NORMAL"
 
                     # Print table row
                     print(f"{attacker_ip:<15} | {pps:<12.2f} | {z_score:<8.2f} | {status}")
 
-                    if self.host_stats[key]['strike_count'] >= 3:
+                    if self.host_stats[key]['strike_count'] >= max_strike_counts:
                         print(f"\n[!!!] MITIGATION TRIGGERED [!!!]")
-                        print(f"Blocked IP {attacker_ip} on Switch {dpid} for 10 seconds!")
+                        print(f"Blocked IP {attacker_ip} on Switch {dpid} for {block_timeout} seconds!")
                         
                         self.host_stats[key]['is_blocked'] = True
                         datapath = ev.msg.datapath
@@ -257,15 +334,16 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         
                         mod = parser.OFPFlowMod(
                             datapath=datapath, 
-                            priority=100, 
+                            priority=block_priority, 
                             match=match, 
                             instructions=inst, 
-                            hard_timeout=10
+                            hard_timeout=block_timeout
                         )
                         datapath.send_msg(mod)
-                        hub.spawn(self._unblock_host, key, 10)
+                        hub.spawn(self._unblock_host, key, block_timeout)
 
-            self.flow_stats[key] = (total_packets, current_time)
+            else:
+                self.flow_stats[key] = (total_packets, current_time)
             
     @set_ev_cls(ofp_event.EventOFPPortStatsReply, MAIN_DISPATCHER)
     def _port_stats_reply_handler(self, ev):
@@ -288,9 +366,10 @@ class SimpleSwitch13(app_manager.OSKenApp):
                     prev_tx, prev_rx, prev_time = self.port_stats[key]
                     time_diff = current_time - prev_time
                     
-                    if time_diff > 0:
+                    if time_diff > 0.1:
                         tx_pps = (stat.tx_packets - prev_tx) / time_diff
                         rx_pps = (stat.rx_packets - prev_rx) / time_diff
+                        self.port_stats[key] = (stat.tx_packets, stat.rx_packets, current_time)
 
                         if key not in self.ewma_stats: 
                             self.ewma_stats[key] = (tx_pps, rx_pps) 
@@ -303,5 +382,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         
                         # Print table row
                         print(f"{stat.port_no:<8} | {tx_pps:<15.2f} | {rx_pps:<15.2f}")
-                
-                self.port_stats[key] = (stat.tx_packets, stat.rx_packets, current_time)
+                else:
+                    self.port_stats[key] = (stat.tx_packets, stat.rx_packets, current_time)
+
+               

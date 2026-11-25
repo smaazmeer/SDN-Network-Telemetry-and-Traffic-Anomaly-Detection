@@ -13,7 +13,7 @@ class linuxRouter(Node):
         self.cmd('sysctl net.ipv4.ip_forward=1')
 
     def terminate(self):
-        self.cmd('sysctl net.ipv4.ip_forwarding=0')
+        self.cmd('sysctl net.ipv4.ip_forward=0')
         super(linuxRouter, self).terminate()
 
 
