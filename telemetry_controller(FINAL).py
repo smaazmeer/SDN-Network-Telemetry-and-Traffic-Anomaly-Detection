@@ -12,6 +12,7 @@ from os_ken.lib import hub
 import time # Customly Added
 import math
 import os
+from prometheus_client import Gauge, Counter, start_http_server
 
 """SETTINGS"""
 poll_interval = float(os.environ.get("POLL_INTERVAL", 5))
@@ -26,6 +27,27 @@ warm_up_timeout = 10 + poll_interval # 10s is my baseline
 # Port-scan detection (destination-port entropy)
 scan_entropy_threshold = float(os.environ.get("ENTROPY_THRESHOLD", 3.0))  # bits
 min_scan_packets = int(os.environ.get("MIN_SCAN_PACKETS", 10))            # packets in one poll window
+
+# New-flow-rate detection (second flood signal, EWMA + z-score on new flow rules per second per host)
+min_new_flow_rate = float(os.environ.get("MIN_NEW_FLOW_RATE", 20))        # new flows per second floor
+
+# Prometheus metrics endpoint (Prometheus scrapes http://localhost:<port>/metrics)
+metrics_port = int(os.environ.get("METRICS_PORT", 9101))
+
+"""METRICS (exported to Prometheus, drawn by Grafana)"""
+HOST_LABELS = ['dpid', 'ip']
+m_host_pps = Gauge('sdn_host_pps', 'Request packets per second sent by a host', HOST_LABELS)
+m_host_z = Gauge('sdn_host_zscore', 'Z-score of the host rate against its EWMA baseline', HOST_LABELS)
+m_host_mean = Gauge('sdn_host_ewma_pps', 'EWMA baseline of the host rate (packets per second)', HOST_LABELS)
+m_host_warmup = Gauge('sdn_host_warmup', '1 while the host is still in warm-up, else 0', HOST_LABELS)
+m_host_blocked = Gauge('sdn_host_blocked', '1 while a drop rule is active for the host, else 0', HOST_LABELS)
+m_host_entropy = Gauge('sdn_host_port_entropy_bits', 'Destination-port entropy of the host in the last polling window', HOST_LABELS)
+m_mitigations = Counter('sdn_mitigations_total', 'Mitigation rules installed', ['dpid', 'ip', 'reason'])
+m_port_tx = Gauge('sdn_port_tx_pps', 'Transmitted packets per second on a switch port', ['dpid', 'port'])
+m_port_rx = Gauge('sdn_port_rx_pps', 'Received packets per second on a switch port', ['dpid', 'port'])
+m_poll = Gauge('sdn_poll_interval_seconds', 'Configured telemetry polling interval')
+m_host_nf_rate = Gauge('sdn_host_new_flow_rate', 'New flow rules created per second by a host', HOST_LABELS)
+m_host_nf_z = Gauge('sdn_host_new_flow_zscore', 'Z-score of the host new-flow rate against its EWMA baseline', HOST_LABELS)
 
 class SimpleSwitch13(app_manager.OSKenApp):
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
@@ -51,8 +73,13 @@ class SimpleSwitch13(app_manager.OSKenApp):
 
         self.request_seen = set()
         self.port_prev = {}
+        self.rule_prev = {}   # (dpid, ip) -> (number of flow rules, time) for the new-flow rate
+        self.nf_stats = {}    # (dpid, ip) -> EWMA state of the new-flow rate
 
-        print(f"SETTINGS: POLL INTERVAL = {poll_interval}, Z_SCORE THRESHOLD = {z_score_threshold}, MAX NORMAL = {max_normal_PPS}, MAX STRIKE_COUNT = {max_strike_counts}, ALPHA = {alpha}, BLOCK_TIMEOUT = {block_timeout}, ENTROPY THRESHOLD = {scan_entropy_threshold}, MIN SCAN PACKETS = {min_scan_packets}")
+        start_http_server(metrics_port)
+        m_poll.set(poll_interval)
+
+        print(f"SETTINGS: POLL INTERVAL = {poll_interval}, Z_SCORE THRESHOLD = {z_score_threshold}, MAX NORMAL = {max_normal_PPS}, MAX STRIKE_COUNT = {max_strike_counts}, ALPHA = {alpha}, BLOCK_TIMEOUT = {block_timeout}, ENTROPY THRESHOLD = {scan_entropy_threshold}, MIN SCAN PACKETS = {min_scan_packets}, MIN NEW FLOW RATE = {min_new_flow_rate}, METRICS PORT = {metrics_port}")
 
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
@@ -184,6 +211,8 @@ class SimpleSwitch13(app_manager.OSKenApp):
         self.blocked.add(key)
         if key in self.host_stats:
             self.host_stats[key]['is_blocked'] = True
+        m_host_blocked.labels(str(datapath.id), ip).set(1)
+        m_mitigations.labels(str(datapath.id), ip, reason).inc()
 
         print(f"\n[!!!] MITIGATION TRIGGERED [!!!]")
         print(f"{reason}: blocked IP {ip} on Switch {datapath.id} for {block_timeout} seconds!")
@@ -209,7 +238,21 @@ class SimpleSwitch13(app_manager.OSKenApp):
         self.blocked.discard(key)
         if key in self.host_stats:
             self.host_stats[key]['is_blocked'] = False
+        m_host_blocked.labels(str(key[0]), key[1]).set(0)
         print(f"[*] MEMORY RESET: IP {key[1]} block expired. Monitoring resumed.")
+
+    def _ewma_check(self, st, value, floor, warming):
+        ### EWMA + z-score on one value. Returns (z_score, is_anomaly). Same maths as the packet-rate detector. ###
+        diff = value - st['mean']
+        std_dev = max(math.sqrt(st['var']), 0.1)
+        z_score = diff / std_dev
+        if (not warming) and z_score > z_score_threshold and value > floor:
+            st['strikes'] += 1           # anomaly: baseline is NOT updated
+            return z_score, True
+        st['strikes'] = 0
+        st['mean'] = st['mean'] + self.ALPHA * diff
+        st['var'] = (1 - self.ALPHA) * (st['var'] + self.ALPHA * (diff ** 2))
+        return z_score, False
 
     def _calculate_entropy(self, port_counts):
         total = 0
@@ -258,10 +301,10 @@ class SimpleSwitch13(app_manager.OSKenApp):
 
             if attacker_ip is None:
                 continue
-
+            # A TCP rule with no destination port is a REPLY rule (victim -> attacker).
+            # Replies are not flood traffic, so they are not counted towards the host's rate.
             if stat.match.get('ip_proto') == 6 and stat.match.get('tcp_dst') is None:
                 continue
-
             ip_totals[attacker_ip] = ip_totals.get(attacker_ip, 0) + stat.packet_count
 
         # Part B: NEW packets per destination port, per source IP (feeds the scan detector)
@@ -284,9 +327,57 @@ class SimpleSwitch13(app_manager.OSKenApp):
             entropy = self._calculate_entropy(port_counts)
             total_pkts = sum(port_counts.values())
             print(f"[ENTROPY] sw{dpid} {src} | ports: {len(port_counts)} | packets: {total_pkts} | Entropy = {entropy:.2f} bits")
+            m_host_entropy.labels(str(dpid), src).set(entropy)
 
             if entropy > scan_entropy_threshold and total_pkts >= min_scan_packets:
                 self._block_host(datapath, src, "PORT SCAN")
+
+        # hosts with no new port data in this window: reset their entropy so old values don't linger on the graph
+        for ip in ip_totals:
+            if ip not in per_src:
+                m_host_entropy.labels(str(dpid), ip).set(0)
+
+        # Part C: NEW-FLOW RATE per source IP (new flow rules per second, EWMA + z-score)
+        rule_counts = {}
+        for stat in flows:
+            src = stat.match.get('ipv4_src')
+            if src is not None:
+                rule_counts[src] = rule_counts.get(src, 0) + 1
+
+        for src, count in rule_counts.items():
+            key = (dpid, src)
+            prev = self.rule_prev.get(key)
+            if prev is None:
+                self.rule_prev[key] = (count, current_time)   # first sighting: nothing to compare with yet
+                continue
+            prev_count, prev_time = prev
+            dt = current_time - prev_time
+            if dt <= 0.1:
+                continue
+            self.rule_prev[key] = (count, current_time)
+            new_flows = count - prev_count
+            if new_flows < 0:
+                continue                                       # rules were removed, skip this sample
+
+            rate = new_flows / dt
+            m_host_nf_rate.labels(str(dpid), src).set(rate)
+
+            if key in self.blocked:
+                m_host_nf_z.labels(str(dpid), src).set(0)
+                continue
+
+            st = self.nf_stats.get(key)
+            if st is None:
+                self.nf_stats[key] = {'first_seen': current_time, 'mean': rate, 'var': 0.0, 'strikes': 0}
+                continue
+
+            warming = (current_time - st['first_seen']) <= warm_up_timeout
+            z, anomaly = self._ewma_check(st, rate, min_new_flow_rate, warming)
+            m_host_nf_z.labels(str(dpid), src).set(z)
+            if rate > 0:
+                print(f"[NEW-FLOWS] sw{dpid} {src} | {rate:.1f}/s | z = {z:.2f} | strikes {st['strikes']}/{max_strike_counts}")
+            if st['strikes'] >= max_strike_counts:
+                self._block_host(datapath, src, "NEW-FLOW FLOOD")
 
         # Dashboard Header for Flows
         print(f"\n" + "="*65)
@@ -324,6 +415,8 @@ class SimpleSwitch13(app_manager.OSKenApp):
                     # If already blocked, show that on the dashboard
                     if self.host_stats[key]['is_blocked']:
                         print(f"{attacker_ip:<15} | {pps:<12.2f} | {'-':<8} | [BLOCKED]")
+                        m_host_pps.labels(str(dpid), attacker_ip).set(pps)
+                        m_host_z.labels(str(dpid), attacker_ip).set(0)
                         continue
                         
                     old_ewma_mean = self.host_stats[key]['ewma_mean']
@@ -361,6 +454,10 @@ class SimpleSwitch13(app_manager.OSKenApp):
 
                     # Print table row
                     print(f"{attacker_ip:<15} | {pps:<12.2f} | {z_score:<8.2f} | {status}")
+                    m_host_pps.labels(str(dpid), attacker_ip).set(pps)
+                    m_host_z.labels(str(dpid), attacker_ip).set(z_score)
+                    m_host_mean.labels(str(dpid), attacker_ip).set(self.host_stats[key]['ewma_mean'])
+                    m_host_warmup.labels(str(dpid), attacker_ip).set(1 if self.host_stats[key]['warm_up'] else 0)
 
                     if self.host_stats[key]['strike_count'] >= max_strike_counts:
                         self._block_host(datapath, attacker_ip, "FLOOD")
@@ -405,5 +502,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
                         
                         # Print table row
                         print(f"{stat.port_no:<8} | {tx_pps:<15.2f} | {rx_pps:<15.2f}")
+                        m_port_tx.labels(str(dpid), str(stat.port_no)).set(tx_pps)
+                        m_port_rx.labels(str(dpid), str(stat.port_no)).set(rx_pps)
                 else:
                     self.port_stats[key] = (stat.tx_packets, stat.rx_packets, current_time)
