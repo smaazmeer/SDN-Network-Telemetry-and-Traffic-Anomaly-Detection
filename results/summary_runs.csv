@@ -1,0 +1,73 @@
+run_dir,poll,run,phase,detected,reason,detection_delay_s,mitigation_ms,fp_count,fp_per_min,ctl_kbit_s,ctl_stats_kbit_s,cpu_percent
+poll1_run1,1.0,1,syn_flood,1,FLOOD,2.6252119541168213,83.23,,,,,
+poll1_run1,1.0,1,udp_flood,1,FLOOD,3.6090049743652344,54.73,,,,,
+poll1_run1,1.0,1,scan,1,PORT SCAN,0.5202751159667969,19.71,,,,,
+poll1_run1,1.0,1,false_positives,,,,,0,0.0,,,
+poll1_run1,1.0,1,load_normal,,,,,,,49.96170626040338,,0.5333333333333333
+poll1_run1,1.0,1,load_syn_flood,,,,,,,6164.183146931109,,59.061578947368425
+poll1_run1,1.0,1,load_udp_flood,,,,,,,1172.0747104511308,,10.291578947368421
+poll1_run1,1.0,1,load_scan,,,,,,,3588.954683520794,,
+poll1_run2,1.0,2,syn_flood,1,FLOOD,2.4829771518707275,54.8,,,,,
+poll1_run2,1.0,2,udp_flood,1,FLOOD,2.880902051925659,106.83,,,,,
+poll1_run2,1.0,2,scan,1,PORT SCAN,0.3077681064605713,22.58,,,,,
+poll1_run2,1.0,2,false_positives,,,,,0,0.0,,,
+poll1_run2,1.0,2,load_normal,,,,,,,49.34433020695678,,0.5333333333333333
+poll1_run2,1.0,2,load_syn_flood,,,,,,,1166.4930845392687,,10.708421052631579
+poll1_run2,1.0,2,load_udp_flood,,,,,,,937.1925996084482,,8.739
+poll1_run2,1.0,2,load_scan,,,,,,,4581.929008550178,,
+poll1_run3,1.0,3,syn_flood,1,FLOOD,2.254472017288208,5.6,,,,,
+poll1_run3,1.0,3,udp_flood,1,FLOOD,2.889863967895508,116.36,,,,,
+poll1_run3,1.0,3,scan,1,PORT SCAN,1.139807939529419,16.83,,,,,
+poll1_run3,1.0,3,false_positives,,,,,0,0.0,,,
+poll1_run3,1.0,3,load_normal,,,,,,,49.82672798319057,,0.5333333333333333
+poll1_run3,1.0,3,load_syn_flood,,,,,,,256.8370006586499,,2.0189473684210526
+poll1_run3,1.0,3,load_udp_flood,,,,,,,1874.9581288063189,,17.299444444444443
+poll1_run3,1.0,3,load_scan,,,,,,,4609.758126471677,,0.99
+poll2_run1,2.0,1,syn_flood,1,FLOOD,5.554256916046143,90.68,,,,,
+poll2_run1,2.0,1,udp_flood,1,FLOOD,3.401559829711914,6.25,,,,,
+poll2_run1,2.0,1,scan,1,PORT SCAN,1.4018359184265137,33.96,,,,,
+poll2_run1,2.0,1,false_positives,,,,,0,0.0,,,
+poll2_run1,2.0,1,load_normal,,,,,,,26.10293683154375,,0.23333333333333334
+poll2_run1,2.0,1,load_syn_flood,,,,,,,4664.4792149960085,,50.5455
+poll2_run1,2.0,1,load_udp_flood,,,,,,,1769.8149516254489,,14.43421052631579
+poll2_run1,2.0,1,load_scan,,,,,,,3803.4774468230335,,
+poll2_run2,2.0,2,syn_flood,1,FLOOD,5.449218034744263,52.58,,,,,
+poll2_run2,2.0,2,udp_flood,1,FLOOD,2.540249824523926,48.51,,,,,
+poll2_run2,2.0,2,scan,1,PORT SCAN,1.8450419902801514,15.32,,,,,
+poll2_run2,2.0,2,false_positives,,,,,0,0.0,,,
+poll2_run2,2.0,2,load_normal,,,,,,,26.775606830850116,,0.3333333333333333
+poll2_run2,2.0,2,load_syn_flood,,,,,,,5712.717797928783,,52.3925
+poll2_run2,2.0,2,load_udp_flood,,,,,,,740.3017967944647,,7.095263157894737
+poll2_run2,2.0,2,load_scan,,,,,,,3691.1021393118895,,
+poll2_run3,2.0,3,syn_flood,1,FLOOD,5.777666091918945,103.65,,,,,
+poll2_run3,2.0,3,udp_flood,1,FLOOD,6.039774179458618,10.54,,,,,
+poll2_run3,2.0,3,scan,1,PORT SCAN,0.2241048812866211,35.55,,,,,
+poll2_run3,2.0,3,false_positives,,,,,0,0.0,,,
+poll2_run3,2.0,3,load_normal,,,,,,,26.226668501371716,,0.3
+poll2_run3,2.0,3,load_syn_flood,,,,,,,2288.343517775778,,21.267894736842106
+poll2_run3,2.0,3,load_udp_flood,,,,,,,1449.086115054652,,14.0525
+poll2_run3,2.0,3,load_scan,,,,,,,468.4283284537082,,7.99
+poll5_run1,5.0,1,syn_flood,1,FLOOD,39.11832404136658,2445.62,,,,,
+poll5_run1,5.0,1,udp_flood,1,FLOOD,14.422965049743652,57.33,,,,,
+poll5_run1,5.0,1,scan,1,PORT SCAN,4.29775595664978,17.98,,,,,
+poll5_run1,5.0,1,false_positives,,,,,0,0.0,,,
+poll5_run1,5.0,1,load_normal,,,,,,,12.20899991111804,,0.16666666666666666
+poll5_run1,5.0,1,load_syn_flood,,,,,,,3683.189452726782,,60.968999999999994
+poll5_run1,5.0,1,load_udp_flood,,,,,,,3144.744797622855,,31.710526315789473
+poll5_run1,5.0,1,load_scan,,,,,,,3058.554687227146,,5.0
+poll5_run2,5.0,2,syn_flood,1,FLOOD,14.317444086074829,93.69,,,,,
+poll5_run2,5.0,2,udp_flood,1,FLOOD,14.058640003204346,9.37,,,,,
+poll5_run2,5.0,2,scan,1,PORT SCAN,4.014019966125488,12.87,,,,,
+poll5_run2,5.0,2,false_positives,,,,,0,0.0,,,
+poll5_run2,5.0,2,load_normal,,,,,,,12.121442399916917,,0.16666666666666666
+poll5_run2,5.0,2,load_syn_flood,,,,,,,5602.344330992062,,58.9825
+poll5_run2,5.0,2,load_udp_flood,,,,,,,3679.462361020889,,35.55578947368421
+poll5_run2,5.0,2,load_scan,,,,,,,4139.480879611223,,
+poll5_run3,5.0,3,syn_flood,1,FLOOD,14.460999965667725,4.72,,,,,
+poll5_run3,5.0,3,udp_flood,1,FLOOD,14.64070200920105,2.92,,,,,
+poll5_run3,5.0,3,scan,1,PORT SCAN,4.587501049041748,16.38,,,,,
+poll5_run3,5.0,3,false_positives,,,,,0,0.0,,,
+poll5_run3,5.0,3,load_normal,,,,,,,12.213106598718845,,0.16666666666666666
+poll5_run3,5.0,3,load_syn_flood,,,,,,,335.81609694105265,,2.3815789473684212
+poll5_run3,5.0,3,load_udp_flood,,,,,,,78.23075348543921,,0.6789473684210526
+poll5_run3,5.0,3,load_scan,,,,,,,4190.6476108207835,,
