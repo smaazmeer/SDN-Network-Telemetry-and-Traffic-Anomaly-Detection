@@ -12,6 +12,7 @@ from os_ken.lib import hub
 import time # Customly Added
 import math
 import os
+import csv
 from prometheus_client import Gauge, Counter, start_http_server
 
 """SETTINGS"""
@@ -30,6 +31,9 @@ min_scan_packets = int(os.environ.get("MIN_SCAN_PACKETS", 10))            # pack
 
 # New-flow-rate detection (second flood signal, EWMA + z-score on new flow rules per second per host)
 min_new_flow_rate = float(os.environ.get("MIN_NEW_FLOW_RATE", 20))        # new flows per second floor
+
+# Event log for the experiments (CSV). Leave EVENT_LOG unset to disable it.
+event_log_path = os.environ.get("EVENT_LOG", "")
 
 # Prometheus metrics endpoint (Prometheus scrapes http://localhost:<port>/metrics)
 metrics_port = int(os.environ.get("METRICS_PORT", 9101))
@@ -73,11 +77,24 @@ class SimpleSwitch13(app_manager.OSKenApp):
 
         self.request_seen = set()
         self.port_prev = {}
+        self.barrier_wait = {}  # (dpid, xid) -> (time of detection, ip, reason), used to time the rule install
+        self.event_file = None
+        self.event_writer = None
+        if event_log_path:
+            is_new = (not os.path.exists(event_log_path)) or os.path.getsize(event_log_path) == 0
+            self.event_file = open(event_log_path, 'a', buffering=1, newline='')
+            self.event_writer = csv.writer(self.event_file, lineterminator='\n')
+            if is_new:
+                self.event_writer.writerow(['epoch', 'event', 'dpid', 'ip', 'reason', 'detail'])
         self.rule_prev = {}   # (dpid, ip) -> (number of flow rules, time) for the new-flow rate
         self.nf_stats = {}    # (dpid, ip) -> EWMA state of the new-flow rate
 
         start_http_server(metrics_port)
         m_poll.set(poll_interval)
+        self._log_event('START', 0, '', 'SETTINGS',
+                        f"poll={poll_interval} z={z_score_threshold} max_pps={max_normal_PPS} strikes={max_strike_counts} "
+                        f"alpha={alpha} block={block_timeout} entropy={scan_entropy_threshold} min_scan_pkts={min_scan_packets} "
+                        f"min_new_flow={min_new_flow_rate}")
 
         print(f"SETTINGS: POLL INTERVAL = {poll_interval}, Z_SCORE THRESHOLD = {z_score_threshold}, MAX NORMAL = {max_normal_PPS}, MAX STRIKE_COUNT = {max_strike_counts}, ALPHA = {alpha}, BLOCK_TIMEOUT = {block_timeout}, ENTROPY THRESHOLD = {scan_entropy_threshold}, MIN SCAN PACKETS = {min_scan_packets}, MIN NEW FLOW RATE = {min_new_flow_rate}, METRICS PORT = {metrics_port}")
 
@@ -203,11 +220,18 @@ class SimpleSwitch13(app_manager.OSKenApp):
                 self._request_stats(dp)
             hub.sleep(poll_interval)  # Wait poll_interval seconds before asking again
 
-    def _block_host(self, datapath, ip, reason):
-        ### One place that installs the drop rule, used by BOTH the flood and the scan detector ###
+    def _log_event(self, event, dpid, ip, reason, detail=""):
+        ### Appends one line to the experiment event log (epoch seconds, so it lines up with the run script's marks) ###
+        if self.event_writer is not None:
+            self.event_writer.writerow([f"{time.time():.6f}", event, dpid, ip, reason, detail])
+
+    def _block_host(self, datapath, ip, reason, detail=""):
+        ### One place that installs the drop rule, used by the flood, scan and new-flow detectors ###
         key = (datapath.id, ip)
         if key in self.blocked:
             return  # already has a drop rule, don't install it twice
+        t_detect = time.time()
+        self._log_event('DETECT', datapath.id, ip, reason, detail)
         self.blocked.add(key)
         if key in self.host_stats:
             self.host_stats[key]['is_blocked'] = True
@@ -231,10 +255,24 @@ class SimpleSwitch13(app_manager.OSKenApp):
             hard_timeout=block_timeout
         )
         datapath.send_msg(mod)
+        # A barrier request is answered only after the switch has processed the flow-mod, so the reply time
+        # tells us when the drop rule is really in place (mitigation time).
+        barrier = parser.OFPBarrierRequest(datapath)
+        datapath.send_msg(barrier)
+        self.barrier_wait[(datapath.id, barrier.xid)] = (t_detect, ip, reason)
         hub.spawn(self._unblock_host, key, block_timeout)
+
+    @set_ev_cls(ofp_event.EventOFPBarrierReply, MAIN_DISPATCHER)
+    def _barrier_reply_handler(self, ev):
+        dpid = ev.msg.datapath.id
+        item = self.barrier_wait.pop((dpid, ev.msg.xid), None)
+        if item is not None:
+            t_detect, ip, reason = item
+            self._log_event('INSTALLED', dpid, ip, reason, f"mitigation_ms={(time.time() - t_detect) * 1000:.2f}")
 
     def _unblock_host(self, key, delay):
         hub.sleep(delay)
+        self._log_event('UNBLOCK', key[0], key[1], 'EXPIRED')
         self.blocked.discard(key)
         if key in self.host_stats:
             self.host_stats[key]['is_blocked'] = False
@@ -330,7 +368,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
             m_host_entropy.labels(str(dpid), src).set(entropy)
 
             if entropy > scan_entropy_threshold and total_pkts >= min_scan_packets:
-                self._block_host(datapath, src, "PORT SCAN")
+                self._block_host(datapath, src, "PORT SCAN", f"entropy={entropy:.2f} ports={len(port_counts)} packets={total_pkts}")
 
         # hosts with no new port data in this window: reset their entropy so old values don't linger on the graph
         for ip in ip_totals:
@@ -377,7 +415,7 @@ class SimpleSwitch13(app_manager.OSKenApp):
             if rate > 0:
                 print(f"[NEW-FLOWS] sw{dpid} {src} | {rate:.1f}/s | z = {z:.2f} | strikes {st['strikes']}/{max_strike_counts}")
             if st['strikes'] >= max_strike_counts:
-                self._block_host(datapath, src, "NEW-FLOW FLOOD")
+                self._block_host(datapath, src, "NEW-FLOW FLOOD", f"rate={rate:.1f}/s z={z:.1f}")
 
         # Dashboard Header for Flows
         print(f"\n" + "="*65)
@@ -454,13 +492,15 @@ class SimpleSwitch13(app_manager.OSKenApp):
 
                     # Print table row
                     print(f"{attacker_ip:<15} | {pps:<12.2f} | {z_score:<8.2f} | {status}")
+                    if old_strike_count == 1:
+                        self._log_event('WARN', dpid, attacker_ip, 'FLOOD', f"pps={pps:.1f} z={z_score:.1f}")
                     m_host_pps.labels(str(dpid), attacker_ip).set(pps)
                     m_host_z.labels(str(dpid), attacker_ip).set(z_score)
                     m_host_mean.labels(str(dpid), attacker_ip).set(self.host_stats[key]['ewma_mean'])
                     m_host_warmup.labels(str(dpid), attacker_ip).set(1 if self.host_stats[key]['warm_up'] else 0)
 
                     if self.host_stats[key]['strike_count'] >= max_strike_counts:
-                        self._block_host(datapath, attacker_ip, "FLOOD")
+                        self._block_host(datapath, attacker_ip, "FLOOD", f"pps={pps:.1f} z={z_score:.1f} strikes={old_strike_count}")
 
             else:
                 self.flow_stats[key] = (total_packets, current_time)
